@@ -538,10 +538,10 @@ if [ "$SSL_MODE" != none ]; then
     echo " the panel now uses HTTPS"
   else
     warn "no certificate yet${why:+: $why}"
-    warn "the panel works on HTTP for now: try again from Settings > SSL"
+    warn "the panel works on HTTP for now: try again from Settings > SSL or run dns-ui ssl $SSL_HOST"
   fi
 fi
 
 msg "DNS-UI $VERSION is installed"
 signin
-if [ "$SSL_MODE" = none ]; then echo "To use HTTPS later, open Settings > SSL."; fi
+if [ "$SSL_MODE" = none ]; then echo "To use HTTPS later, run: dns-ui ssl <your-domain>  (or open Settings > SSL)."; fi

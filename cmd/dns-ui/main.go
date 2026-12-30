@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,10 +35,10 @@ func dataDir() string {
 	return "/etc/dns-ui"
 }
 
-// usage is all a person needs: the menu. The other commands (run, version, uri, setting,
-// node join) are for systemd and the installers.
+// usage is all a person needs: the menu, and `dns-ui ssl`. The other commands (run, version,
+// uri, setting, node join) are for systemd and the installers.
 func usage() {
-	fmt.Println("DNS-UI " + version.Version + "\n\nRun dns-ui as root to open the menu.")
+	fmt.Println("DNS-UI " + version.Version + "\n\nRun dns-ui as root to open the menu.\n\n  dns-ui ssl <domain> [--email EMAIL]   get a Let's Encrypt certificate for the panel")
 }
 
 func main() {
@@ -60,6 +61,23 @@ func main() {
 		err = printURI()
 	case "setting", "settings":
 		err = setting(args[1:])
+	case "ssl", "cert":
+		if os.Geteuid() != 0 && os.Getenv("DNS_UI_DIR") == "" {
+			errorf("run dns-ui as root")
+			os.Exit(1)
+		}
+		host, rest := "", args[1:]
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			host, rest = rest[0], rest[1:]
+		}
+		fs := flag.NewFlagSet("ssl", flag.ExitOnError)
+		domain := fs.String("domain", "", "panel domain or IP address")
+		email := fs.String("email", "", "email for Let's Encrypt (optional)")
+		fs.Parse(rest)
+		if host == "" {
+			host = *domain
+		}
+		err = getCert(host, *email)
 	case "node":
 		if len(args) >= 2 && args[1] == "join" {
 			// the token comes in DNS_UI_JOIN (node.sh), or as the next argument
@@ -497,10 +515,11 @@ var menuItems = []menuItem{
 	{"3", "Change the panel port", true, false},
 	{"4", "Change the panel path", true, false},
 	{"5", "Turn two-factor sign-in off", true, false},
-	{"6", "Restart", false, false},
-	{"7", "Stop", false, true},
-	{"8", "Show the log", false, true},
-	{"9", "Uninstall", false, true},
+	{"6", "Get an SSL certificate (Let's Encrypt)", true, false},
+	{"7", "Restart", false, false},
+	{"8", "Stop", false, true},
+	{"9", "Show the log", false, true},
+	{"10", "Uninstall", false, true},
 	{"0", "Exit", false, false},
 }
 
@@ -596,16 +615,18 @@ func menu() {
 		case "5":
 			err = resetTwoFactor(p)
 		case "6":
+			err = sslMenu(p)
+		case "7":
 			msg("Restarting DNS-UI...")
 			err = restartService()
-		case "7":
+		case "8":
 			if p.yesNo("Stop DNS-UI? It stops answering DNS until a restart.", true) {
 				msg("Stopping DNS-UI...")
 				err = quietRun("systemctl", "stop", "dns-ui")
 			}
-		case "8":
-			sh("journalctl", "-u", "dns-ui", "-n", "100", "--no-pager")
 		case "9":
+			sh("journalctl", "-u", "dns-ui", "-n", "100", "--no-pager")
+		case "10":
 			dir := dataDir()
 			if !looksLikeData(dir) {
 				errorf("%s does not look like DNS-UI's data folder, so it is not removed", dir)
@@ -755,6 +776,150 @@ func resetTwoFactor(p prompter) error {
 		return nil
 	}
 	return setting([]string{"--reset-2fa"})
+}
+
+func sslMenu(p prompter) error {
+	db, err := openDB()
+	if err != nil {
+		return err
+	}
+	cur := config.LoadGeneral(db).Domain
+	curEmail := config.LoadSSL(db).Email
+	db.Close()
+	var host string
+	for {
+		q := "Enter the domain or IP address, like panel.example.com: "
+		if cur != "" {
+			q = fmt.Sprintf("Enter the domain or IP address (default=%s): ", cur)
+		}
+		a := strings.ToLower(strings.TrimSpace(p.ask(q)))
+		if a == "" {
+			a = cur
+		}
+		if a == "" {
+			fmt.Println("Nothing changed.")
+			return nil
+		}
+		if !config.ValidHost(a) {
+			errorf("the address must be a domain like panel.example.com or an IP address")
+			continue
+		}
+		host = a
+		break
+	}
+	var email string
+	for {
+		q := "Enter an email for expiry notices (optional): "
+		if curEmail != "" {
+			q = fmt.Sprintf("Enter an email for expiry notices (default=%s): ", curEmail)
+		}
+		a := strings.TrimSpace(p.ask(q))
+		if a == "" {
+			email = curEmail
+			break
+		}
+		if !strings.Contains(a, "@") || !strings.Contains(a[strings.Index(a, "@")+1:], ".") {
+			errorf("invalid email: %s", a)
+			continue
+		}
+		email = a
+		break
+	}
+	if !p.yesNo("Get a certificate for "+host+"? Port 80 must be open.", true) {
+		return nil
+	}
+	return getCert(host, email)
+}
+
+func certFor(db *store.DB, host string) bool {
+	ssl := config.LoadSSL(db)
+	if ssl.Method == "none" || ssl.Method == "" {
+		return false
+	}
+	c, err := tls.LoadX509KeyPair(ssl.CertPath, ssl.KeyPath)
+	if err != nil || len(c.Certificate) == 0 {
+		return false
+	}
+	x, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil || !time.Now().Before(x.NotAfter) {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, cip := range x.IPAddresses {
+			if cip.Equal(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range x.DNSNames {
+		if strings.EqualFold(name, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func getCert(host, email string) error {
+	host = strings.ToLower(strings.TrimSpace(host))
+	email = strings.TrimSpace(email)
+	if host == "" {
+		return errors.New("give the domain, like dns-ui ssl panel.example.com")
+	}
+	if !config.ValidHost(host) {
+		return errors.New("the address must be a domain like panel.example.com or an IP address")
+	}
+	if node.IsJoined(dataDir()) {
+		return errors.New("this server is a node: its settings live on the panel")
+	}
+	start := time.Now()
+	if err := applySettings(settingsIn{domain: host, ssl: "http", email: email, first: true}); err != nil {
+		return err
+	}
+	db, err := openDB()
+	if err != nil {
+		return err
+	}
+	s := config.LoadSSL(db)
+	s.AutoRenew = true
+	err = db.PutJSON(config.KeySSL, s)
+	db.Close()
+	if err != nil {
+		return err
+	}
+	msg("Restarting DNS-UI...")
+	if err := restartService(); err != nil {
+		return err
+	}
+	msg("Getting a certificate for %s from Let's Encrypt...", host)
+	fmt.Println("Keep port 80 open while Let's Encrypt verifies this server.")
+	for i := 0; i < 60; i++ {
+		time.Sleep(2 * time.Second)
+		db, err := openDB()
+		if err == nil {
+			ok := certFor(db, host)
+			db.Close()
+			if ok {
+				fmt.Println("The panel now uses HTTPS.")
+				return showAddress()
+			}
+		}
+		if !version.Docker() {
+			if out, err := exec.Command("journalctl", "-u", "dns-ui", "--since", fmt.Sprintf("@%d", start.Unix()), "-o", "cat").Output(); err == nil {
+				lines := strings.Split(string(out), "\n")
+				for j := len(lines) - 1; j >= 0; j-- {
+					if strings.Contains(lines[j], "certificate renewal failed") {
+						why := lines[j]
+						if _, after, found := strings.Cut(lines[j], " err="); found {
+							why = strings.Trim(strings.TrimSpace(after), `"`)
+						}
+						return fmt.Errorf("no certificate: %s (the panel still works on HTTP)", why)
+					}
+				}
+			}
+		}
+	}
+	return errors.New("no certificate after 2 minutes: check `journalctl -u dns-ui` and that port 80 is reachable")
 }
 
 // looksLikeData reports whether dir is DNS-UI's data folder, which uninstall deletes whole.

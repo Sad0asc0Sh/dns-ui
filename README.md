@@ -153,8 +153,15 @@ sequenceDiagram
 
 Run `dns-ui` as root for the server menu (with Docker: `docker exec -it dns-ui
 dns-ui`): show the panel address, change the sign-in, port or path, turn off
-two-factor, restart, stop, view the log or uninstall. Data lives in
-`/etc/dns-ui` and the service is `dns-ui`.
+two-factor, get an SSL certificate, restart, stop, view the log or uninstall.
+Data lives in `/etc/dns-ui` and the service is `dns-ui`.
+
+To get or replace a Let's Encrypt certificate for the panel from the command
+line (keep port 80 open):
+
+```sh
+dns-ui ssl panel.example.com --email you@example.com
+```
 
 Update the panel from **Settings > Update** or by running the install command again
 (with Docker, pull the new image). Nodes then move to the panel's version on their
