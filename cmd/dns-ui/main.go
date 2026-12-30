@@ -38,7 +38,7 @@ func dataDir() string {
 // usage is all a person needs: the menu, and `dns-ui ssl`. The other commands (run, version,
 // uri, setting, node join) are for systemd and the installers.
 func usage() {
-	fmt.Println("DNS-UI " + version.Version + "\n\nRun dns-ui as root to open the menu.\n\n  dns-ui ssl <domain> [--email EMAIL]   get a Let's Encrypt certificate for the panel")
+	fmt.Println("DNS-UI " + version.Version + "\n\nRun dns-ui as root to open the menu.\n\n  dns-ui ssl <domain> [--email EMAIL]   get a 90-day Let's Encrypt certificate for a domain")
 }
 
 func main() {
@@ -71,7 +71,7 @@ func main() {
 			host, rest = rest[0], rest[1:]
 		}
 		fs := flag.NewFlagSet("ssl", flag.ExitOnError)
-		domain := fs.String("domain", "", "panel domain or IP address")
+		domain := fs.String("domain", "", "panel domain, like dns.example.com")
 		email := fs.String("email", "", "email for Let's Encrypt (optional)")
 		fs.Parse(rest)
 		if host == "" {
@@ -515,7 +515,7 @@ var menuItems = []menuItem{
 	{"3", "Change the panel port", true, false},
 	{"4", "Change the panel path", true, false},
 	{"5", "Turn two-factor sign-in off", true, false},
-	{"6", "Get an SSL certificate (Let's Encrypt)", true, false},
+	{"6", "Get a 90-day SSL certificate for a domain (Let's Encrypt)", true, false},
 	{"7", "Restart", false, false},
 	{"8", "Stop", false, true},
 	{"9", "Show the log", false, true},
@@ -784,13 +784,16 @@ func sslMenu(p prompter) error {
 		return err
 	}
 	cur := config.LoadGeneral(db).Domain
+	if config.IsIP(cur) {
+		cur = "" // never default to an IP address: this option is for 90-day domain certificates
+	}
 	curEmail := config.LoadSSL(db).Email
 	db.Close()
 	var host string
 	for {
-		q := "Enter the domain or IP address, like panel.example.com: "
+		q := "Enter the domain, like dns.example.com: "
 		if cur != "" {
-			q = fmt.Sprintf("Enter the domain or IP address (default=%s): ", cur)
+			q = fmt.Sprintf("Enter the domain (default=%s): ", cur)
 		}
 		a := strings.ToLower(strings.TrimSpace(p.ask(q)))
 		if a == "" {
@@ -800,8 +803,12 @@ func sslMenu(p prompter) error {
 			fmt.Println("Nothing changed.")
 			return nil
 		}
+		if config.IsIP(a) {
+			errorf("enter a domain name like dns.example.com, not an IP address")
+			continue
+		}
 		if !config.ValidHost(a) {
-			errorf("the address must be a domain like panel.example.com or an IP address")
+			errorf("invalid domain: %s (use a domain like dns.example.com)", a)
 			continue
 		}
 		host = a
@@ -825,49 +832,47 @@ func sslMenu(p prompter) error {
 		email = a
 		break
 	}
-	if !p.yesNo("Get a certificate for "+host+"? Port 80 must be open.", true) {
+	if !p.yesNo("Get a 90-day certificate for "+host+"? Port 80 must be open.", true) {
 		return nil
 	}
 	return getCert(host, email)
 }
 
-func certFor(db *store.DB, host string) bool {
+func certFor(db *store.DB, host string) (time.Time, bool) {
 	ssl := config.LoadSSL(db)
 	if ssl.Method == "none" || ssl.Method == "" {
-		return false
+		return time.Time{}, false
 	}
 	c, err := tls.LoadX509KeyPair(ssl.CertPath, ssl.KeyPath)
 	if err != nil || len(c.Certificate) == 0 {
-		return false
+		return time.Time{}, false
 	}
 	x, err := x509.ParseCertificate(c.Certificate[0])
 	if err != nil || !time.Now().Before(x.NotAfter) {
-		return false
+		return time.Time{}, false
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		for _, cip := range x.IPAddresses {
-			if cip.Equal(ip) {
-				return true
-			}
-		}
-		return false
+	if x.NotAfter.Sub(x.NotBefore) < 30*24*time.Hour {
+		return time.Time{}, false
 	}
 	for _, name := range x.DNSNames {
 		if strings.EqualFold(name, host) {
-			return true
+			return x.NotAfter, true
 		}
 	}
-	return false
+	return time.Time{}, false
 }
 
 func getCert(host, email string) error {
 	host = strings.ToLower(strings.TrimSpace(host))
 	email = strings.TrimSpace(email)
 	if host == "" {
-		return errors.New("give the domain, like dns-ui ssl panel.example.com")
+		return errors.New("give the domain, like dns-ui ssl dns.example.com")
+	}
+	if config.IsIP(host) {
+		return errors.New("enter a domain name like dns.example.com, not an IP address (this option issues 90-day domain certificates)")
 	}
 	if !config.ValidHost(host) {
-		return errors.New("the address must be a domain like panel.example.com or an IP address")
+		return errors.New("the domain must look like dns.example.com")
 	}
 	if node.IsJoined(dataDir()) {
 		return errors.New("this server is a node: its settings live on the panel")
@@ -891,16 +896,17 @@ func getCert(host, email string) error {
 	if err := restartService(); err != nil {
 		return err
 	}
-	msg("Getting a certificate for %s from Let's Encrypt...", host)
+	msg("Getting a 90-day certificate for %s from Let's Encrypt...", host)
 	fmt.Println("Keep port 80 open while Let's Encrypt verifies this server.")
 	for i := 0; i < 60; i++ {
 		time.Sleep(2 * time.Second)
 		db, err := openDB()
 		if err == nil {
-			ok := certFor(db, host)
+			exp, ok := certFor(db, host)
 			db.Close()
 			if ok {
-				fmt.Println("The panel now uses HTTPS.")
+				days := int(time.Until(exp).Hours() / 24)
+				fmt.Printf("The panel now uses HTTPS (expires %s, %d days).\n", exp.Format("2006-01-02"), days)
 				return showAddress()
 			}
 		}

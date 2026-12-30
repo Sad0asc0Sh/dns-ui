@@ -156,11 +156,11 @@ dns-ui`): show the panel address, change the sign-in, port or path, turn off
 two-factor, get an SSL certificate, restart, stop, view the log or uninstall.
 Data lives in `/etc/dns-ui` and the service is `dns-ui`.
 
-To get or replace a Let's Encrypt certificate for the panel from the command
-line (keep port 80 open):
+To get or replace a 90-day Let's Encrypt certificate for a domain (not an IP
+address) from the command line (keep port 80 open):
 
 ```sh
-dns-ui ssl panel.example.com --email you@example.com
+dns-ui ssl dns.example.com --email you@example.com
 ```
 
 Update the panel from **Settings > Update** or by running the install command again
